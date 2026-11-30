@@ -64,6 +64,12 @@ pub struct BakedZoom {
     /// Zoom of the "fit" view: 1 shows the whole plate, the text size option (`text_scale.rs`)
     /// makes it 1.25 to 2 so the printed legends grow; `Fit` returns to it, panning stays free.
     pub base: f32,
+    /// Pointer-driven focus: the bay hover highlight and tooltip, click-to-zoom and drag-to-pan, all
+    /// on one surface under the controls. `true` is the mouse behaviour. A host that drives the zoom
+    /// itself (a touch UI calling `focus_rect` / `request`) sets `false`: `update` then registers no
+    /// pointer surface, so nothing shadows the controls, and the hover stays `None`. Requests, the
+    /// keys and pinch / Ctrl + scroll still work.
+    pub pointer_focus: bool,
 }
 
 impl Default for BakedZoom {
@@ -75,6 +81,7 @@ impl Default for BakedZoom {
             request: None,
             hover: None,
             base: MIN_ZOOM,
+            pointer_focus: true,
         }
     }
 }
@@ -146,6 +153,7 @@ impl BakedZoom {
         *self = Self {
             zoom: self.base,
             base: self.base,
+            pointer_focus: self.pointer_focus,
             ..Self::default()
         };
     }
@@ -233,7 +241,8 @@ impl BakedZoom {
     }
 
     /// Per-frame step: pending request, keys, Ctrl+scroll / pinch, and the pan drag. Call before the
-    /// controls are registered so they win over the drag surface.
+    /// controls are registered so they win over the drag surface. With `pointer_focus` off the hover,
+    /// click-to-zoom and pan drag (and their surface) are skipped.
     pub fn update(
         &mut self,
         ui: &mut Ui,
@@ -255,6 +264,12 @@ impl BakedZoom {
             if (factor - 1.0).abs() > 1e-3 {
                 self.zoom_about(factor, p, view, aspect);
             }
+        }
+        if !self.pointer_focus {
+            // No surface under the controls and no hover: the host owns the zoom.
+            self.hover = None;
+            self.normalize(view, aspect);
+            return;
         }
         let resp = ui.interact(
             view,
@@ -644,5 +659,142 @@ mod tests {
         for (_, bay, _) in SECTIONS {
             assert!(layout.bays.contains_key(bay), "{bay}");
         }
+    }
+
+    /// Run `update` headlessly, one frame per entry, each with its own input events; returns the bay
+    /// hover seen after every frame. Widgets are registered a frame before they can be hit, so
+    /// callers start with an empty frame.
+    fn drive(z: &mut BakedZoom, frames: Vec<Vec<egui::Event>>) -> Vec<Option<Section>> {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1800.0, 460.0));
+        frames
+            .into_iter()
+            .map(|events| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| z.update(ui, view(), ASPECT, &bays()));
+                });
+                z.hover
+            })
+            .collect()
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// A click on the middle of the piano bay at zoom 1.
+    fn click_on_piano(z: &mut BakedZoom) -> Vec<Option<Section>> {
+        let plate = z.plate_rect(view(), ASPECT);
+        let b = &bays()["bay-piano"];
+        let p = pos2(
+            plate.left() + (b.x + b.w * 0.5) * plate.width(),
+            plate.top() + (b.y + b.h * 0.5) * plate.height(),
+        );
+        drive(
+            z,
+            vec![
+                vec![],
+                vec![egui::Event::PointerMoved(p)],
+                vec![button(p, true)],
+                vec![button(p, false)],
+                vec![egui::Event::PointerGone],
+            ],
+        )
+    }
+
+    /// A drag of empty plate while zoomed into the organ bay.
+    fn drag_zoomed(z: &mut BakedZoom) {
+        let v = view();
+        z.apply(ZoomRequest::Section(Section::Organ), v, ASPECT, &bays());
+        // The organ bay sits at the left edge, so its centre is already at the left limit: drag left
+        // (the centre moves right) or the clamp would hide the pan.
+        let a = pos2(v.left() + 900.0, v.center().y);
+        let (b, c) = (a - vec2(60.0, 0.0), a - vec2(120.0, 0.0));
+        drive(
+            z,
+            vec![
+                vec![],
+                vec![egui::Event::PointerMoved(a)],
+                vec![button(a, true)],
+                vec![egui::Event::PointerMoved(b)],
+                vec![egui::Event::PointerMoved(c)],
+                vec![button(c, false)],
+            ],
+        );
+    }
+
+    #[test]
+    fn pointer_focus_is_on_by_default_and_a_click_on_a_bay_zooms_to_it() {
+        let mut z = BakedZoom::default();
+        assert!(z.pointer_focus, "the upstream behaviour is unchanged");
+        let hovers = click_on_piano(&mut z);
+        assert!(hovers.contains(&Some(Section::Piano)), "{hovers:?}");
+        assert_eq!(z.section, Some(Section::Piano));
+        assert!(z.zoom > MIN_ZOOM + 0.5, "zoom {}", z.zoom);
+    }
+
+    #[test]
+    fn without_pointer_focus_no_hover_and_a_click_does_not_zoom() {
+        let mut z = BakedZoom {
+            pointer_focus: false,
+            ..BakedZoom::default()
+        };
+        let hovers = click_on_piano(&mut z);
+        assert!(hovers.iter().all(Option::is_none), "{hovers:?}");
+        assert_eq!(z.section, None);
+        assert_eq!(z.zoom, MIN_ZOOM);
+    }
+
+    #[test]
+    fn dragging_empty_plate_pans_by_default_but_not_without_pointer_focus() {
+        let mut on = BakedZoom::default();
+        drag_zoomed(&mut on);
+        let mut off = BakedZoom {
+            pointer_focus: false,
+            ..BakedZoom::default()
+        };
+        drag_zoomed(&mut off);
+        let mut still = BakedZoom {
+            pointer_focus: false,
+            ..BakedZoom::default()
+        };
+        still.apply(
+            ZoomRequest::Section(Section::Organ),
+            view(),
+            ASPECT,
+            &bays(),
+        );
+        assert_ne!(on.center, still.center, "default: the drag pans");
+        assert_eq!(
+            off.center, still.center,
+            "no pointer focus: the plate stays"
+        );
+        assert_eq!(off.zoom, still.zoom);
+    }
+
+    #[test]
+    fn without_pointer_focus_requests_keys_and_fit_still_work() {
+        let mut z = BakedZoom {
+            pointer_focus: false,
+            request: Some(ZoomRequest::Section(Section::Piano)),
+            ..BakedZoom::default()
+        };
+        drive(&mut z, vec![vec![]]);
+        assert!(z.zoom > MIN_ZOOM + 0.5, "a host request still zooms");
+        z.apply(ZoomRequest::Fit, view(), ASPECT, &bays());
+        assert!(!z.pointer_focus, "Fit keeps the flag");
+        assert_eq!(z.zoom, MIN_ZOOM);
     }
 }
